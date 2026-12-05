@@ -27,6 +27,11 @@
 #ifndef NODE_UART_RX_PIN
 #define NODE_UART_RX_PIN 4   // from the S3's TX
 #endif
+// RotorHazard's node protocol on the link UART too (platformio.ini
+// c5mkaio_rhuart), for a network bridge wired where an S3 would be.
+#ifndef NODE_RH_UART
+#define NODE_RH_UART 0
+#endif
 
 namespace nodelink {
 namespace {
@@ -39,6 +44,20 @@ constexpr int64_t kViewEveryUs = 20000;
 // booting restarts, and the bootloader goes back to the previous one.
 constexpr int64_t kTrialUs = 60000000;
 bool rhActive = false;
+#if NODE_RH_UART
+// RH claimed the UART rather than USB (rhActive is set for both).
+bool rhOnUart = false;
+// RH's frequency writes read between scan visits wait for the end of the
+// cycle: the scan's slot list must not change under it.
+bool inVisit = false, pendingFreq = false;
+uint16_t pendingMhz[rhusb::kSeats];
+// The presence reply of Widscan58's UART link, which c5netbridge probes for
+// (a lone 0xFF, about once a second while no client is connected) before it
+// opens its node port.
+const uint8_t kPresence[] = {0xFF, 'W', '5', '8'};
+#else
+constexpr bool rhOnUart = false;
+#endif
 
 struct UartIo : node::Io {
     bool echo = false;
@@ -124,8 +143,21 @@ OtaUpdate ota;
 node::Core* core = nullptr;
 
 struct RhPort : rhusb::Port {
-    void write(const uint8_t* data, size_t size) override { hostlink::sendRaw(data, size); }
+    void write(const uint8_t* data, size_t size) override {
+        if (rhOnUart) uart_write_bytes(kUart, data, size);
+        else hostlink::sendRaw(data, size);
+    }
     void frequencies(const uint16_t* mhz) override {
+#if NODE_RH_UART
+        if (inVisit) {
+            memcpy(pendingMhz, mhz, sizeof pendingMhz);
+            pendingFreq = true;
+            return;
+        }
+#endif
+        apply(mhz);
+    }
+    void apply(const uint16_t* mhz) {
         char payload[64];
         size_t used = (size_t)snprintf(payload, sizeof payload, "P");
         for (unsigned i = 0; i < rhusb::kSeats; ++i)
@@ -150,6 +182,11 @@ void rhSample(unsigned slot, uint16_t value, uint32_t sampleUs);
 // RH's USB session ends only when the console asks: RH starts polling only
 // once a browser connects, so silence from it says nothing.
 void releaseRh() {
+#if NODE_RH_UART
+    rhOnUart = false;
+    pendingFreq = false;
+    core->onVisit = nullptr;
+#endif
     rh.end();
     core->handle("F,0", nowUs());
     rhActive = false;
@@ -172,6 +209,7 @@ bool consoleCommand(const char* line) {
 }
 
 bool usbByte(uint8_t byte) {
+    if (rhOnUart) return false;   // RH is on the UART: USB stays the console
     uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000);
     if (!rhActive) {
         // Do not steal an active S3's radio. Only the RH revision probe claims USB.
@@ -209,6 +247,45 @@ bool usbByte(uint8_t byte) {
     statusled::activity();
     return true;
 }
+
+#if NODE_RH_UART
+void uartRhByte(uint8_t byte, uint32_t nowMs) {
+    // The bridge's probe between RH commands; 0xFF is no RH command.
+    if (byte == kPresence[0] && rh.idle(nowMs)) {
+        uart_write_bytes(kUart, kPresence, sizeof kPresence);
+        return;
+    }
+    rh.feed(byte, nowMs);
+    statusled::activity();
+}
+
+// Between scan visits (~120 us apart), not once per ~1 ms cycle: RH places
+// each reading half way through its round trip, so a reply held to the end
+// of the cycle would move the pass time by up to half the wait.
+void serviceUart() {
+    size_t n = 0;
+    uart_get_buffered_data_len(kUart, &n);
+    if (!n) return;
+    uint8_t buf[32];
+    int k;
+    inVisit = true;
+    while ((k = uart_read_bytes(kUart, buf, sizeof buf, 0)) > 0) {
+        uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000);
+        for (int i = 0; i < k; ++i) uartRhByte(buf[i], nowMs);
+    }
+    inVisit = false;
+}
+
+void claimUart(uint32_t nowMs) {
+    rhActive = true;
+    rhOnUart = true;
+    isActive = true;
+    core->onScanSample = rhSample;
+    core->onVisit = serviceUart;
+    rh.begin(nowMs);
+    confirmImage();
+}
+#endif
 
 void rhSample(unsigned slot, uint16_t value, uint32_t sampleUs) {
     if (!rhActive) return;
@@ -302,6 +379,11 @@ void begin(node::RadioPort* radio, bool radioOk) {
     uart_driver_install(kUart, 1024, 4096, 0, nullptr, 0);
     uart_param_config(kUart, &c);
     uart_set_pin(kUart, NODE_UART_TX_PIN, NODE_UART_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+#if NODE_RH_UART
+    // Hand received bytes to the driver one character time after the last
+    // (default 10, ~110 us at 921600): RH's commands are 1-4 bytes.
+    uart_set_rx_timeout(kUart, 1);
+#endif
     static node::Core instance(*radio, io, &ota);
     core = &instance;
     core->onSample = onSample;
@@ -322,6 +404,43 @@ void begin(node::RadioPort* radio, bool radioOk) {
 }
 
 void poll() {
+#if NODE_RH_UART
+    size_t pending = 0;
+    uart_get_buffered_data_len(kUart, &pending);   // io.rxPending() is false while RH runs
+    if (!pending) return;
+    uint8_t buf[128];
+    int n;
+    while ((n = uart_read_bytes(kUart, buf, sizeof buf, 0)) > 0) {
+        uint32_t nowMs = (uint32_t)(esp_timer_get_time() / 1000);
+        for (int i = 0; i < n; ++i) {
+            uint8_t b = buf[i];
+            if (rhOnUart) {
+                uartRhByte(b, nowMs);
+                continue;
+            }
+            if (rhActive || !enabled) continue;   // RH on USB, or `node off`
+            if (!isActive && b == kPresence[0]) {
+                uart_write_bytes(kUart, kPresence, sizeof kPresence);
+                continue;
+            }
+            // As on USB: only RH's revision probe claims the UART, and only
+            // while no S3 has the radio.
+            if (!isActive && b == rhusb::READ_REVISION_CODE && core->state() != node::State::ErrRf) {
+                claimUart(nowMs);
+                uartRhByte(b, nowMs);
+                continue;
+            }
+            uint32_t before = core->reader.good;
+            core->onByte((char)b, nowUs());
+            if (core->reader.good != before) {
+                lastGateCommand = esp_timer_get_time();
+                statusled::activity();
+                isActive = true;
+                confirmImage();
+            }
+        }
+    }
+#else
     // The length check is a lot cheaper than a read that finds nothing, and
     // this runs once per ~1 ms scan cycle.
     if (!io.rxPending()) return;
@@ -339,6 +458,7 @@ void poll() {
             confirmImage();
         }
     }
+#endif
 }
 
 void confirmImage() {
@@ -348,6 +468,12 @@ void confirmImage() {
 }
 
 void step() {
+#if NODE_RH_UART
+    if (pendingFreq) {
+        pendingFreq = false;
+        rhPort.apply(pendingMhz);
+    }
+#endif
     statusled::update(enabled && !rhActive && esp_timer_get_time() - lastGateCommand < 2000000,
                       core->state() == node::State::ErrRf);
     if (onTrial && esp_timer_get_time() >= kTrialUs) esp_restart();   // back to the previous image
@@ -364,9 +490,15 @@ void step() {
 }
 
 bool active() { return isActive; }
-bool rhUsbActive() { return rhActive; }
+bool rhUsbActive() { return rhActive && !rhOnUart; }
 
 void deactivate() {
+#if NODE_RH_UART
+    if (rhOnUart) {   // `scan on` or `node off` ends RH's UART session
+        releaseRh();
+        return;
+    }
+#endif
     if (!isActive) return;
     isActive = false;
     core->handle("F,0", nowUs());
@@ -388,6 +520,11 @@ void describe(char* out, size_t cap) {
              core->scanMask(), (unsigned long)core->cycles, (unsigned long)core->abortedCycles,
              esp_app_get_description()->version, onTrial ? " (on trial)" : "", (unsigned long)core->chunks,
              (unsigned long)core->badChunks);
+#if NODE_RH_UART
+    size_t used = strlen(out);
+    snprintf(out + used, cap - used, "  rotorhazard %s (uart link on)\n",
+             !rhActive ? "off" : rhOnUart ? "on UART" : "on USB");
+#endif
 }
 
 void console(char* args) {
